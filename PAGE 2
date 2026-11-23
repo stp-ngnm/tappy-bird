@@ -44,9 +44,18 @@ Ptk9PonOn4qZ6PdR1gtTsEgvSRMHwjhKqkmyAUrP4iDNT/PS4d0KP8WW/Zd48V3RwCJ4+e0Ys7Tor1AV
 you can move onto the next steps
 -----------------------------------------
 
-in termux this is mostly the same but android
-however unless your terminal is rooted the ml version
-will not work
+get f-droid off the web and from it the 
+cleverkeys
+termux terminal
+aurrora store
+look into personal security items like firewalls, dns, proxies... 
+orbot is 'popular' darkweb proxy framework for your phone
+intra is a secure dns exchange for you web calling apps
+                         or dont, your care...
+
+termux is mostly the same as linux 
+but if your phone isnt rooted 
+some of the installs are more complicated
 and termux's terminal uses pkg instead of sudo apt... 
 sudo is for root privlage and if rooted termux would use 
 sudo pkg or sudo apt
@@ -59,34 +68,24 @@ apt install ranger
 
 ran by typing ranger and hitting enter quited with q
 
-instead get f-droid off the web and from it the 
-cleverkeys
-termux terminal
-aurrora store
-look into personal security items like firewalls, dns, proxies... 
-orbot is 'popular' darkweb proxy framework for your phone
-intra is a secure dns exchange for you web calling apps
-                         or dont, your care...
 ----------------------------------------------------
 # Update Termux repositories
-pkg update -y && pkg upgrade -y
-
 pkg update && pkg upgrade
-pkg install python python-numpy clang make pkg-config openblas ca-certificates
-pip install requests joblib
 
+# install dependancies
 
-# rooted devices only 
-# you can try this with the proot 
-# but i havent given it a hearty go myself
-# so i dont recomend it
-pip install --no-build-isolation scikit-learn
+pkg install python python-numpy python-scipy make ninja pkg-config openblas clang ca-certificates
+pip install --upgrade pip meson meson-python ninja cython requests joblib
+MATHLIB="m" MAX_JOBS=2 pip install scikit-learn --no-build-isolation
 
-if some of these dont work dont be afraid to figure out work arounds
-i didnt at first know i could or had to install a deb distro in termux 
+if some of these dont want to work use an llm to help figure out work arounds
+i didnt at first know i could or had to install a debina distro in termux 
 for some of the lesser parts like scipy and didnt have to a few years ago
-i might have done something wrong 
+i might have done something different thant i had at first 
+
 ------------------------------------------------------------
+next
+
 to open a nano file type into the terminal
 nano filename then hit enter 
 copy paste the script down there into the nano file 
@@ -97,7 +96,9 @@ ctrl+x y enter
 lastly in terminal type 
 python filename in termux
 it should print the ticket shown at the bottom
+
 -----------------------------------------------------
+
 when your laptops new linux boot is installed and setup
 open your terminal and type
 
