@@ -27,10 +27,6 @@ and get to affassittaitin the machine... ( - . - )
 ---root access is not required
 
 ---takes no more storage than dependacies and py script 
-that was an impressively small amount 
-before now needing to install a debian small in termux 
-taking a 2.8GB bummber out of your phone 
-unless you want to hunt down a work around for some small parts
 all looging and data handling is self suficiant) 
 meaning its an empty hole not a filling data bank
 this requires wifi or cell data
