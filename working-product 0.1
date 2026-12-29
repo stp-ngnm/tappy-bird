@@ -1,0 +1,1059 @@
+"""
+Depth-Aware Trading Bot (Race-Free, Production Hardened)
+Architecture Fixes:
+- Single Input Reader: Background thread handles ALL stdin. No more blocking input() races.
+- Trade Lock: asyncio.Lock() serializes manual/auto trades to prevent state mutation races.
+- Backtest Pair Resolution: Pair is validated and set globally before backtest runs.
+- Rate Limit Safety: MIN_API_INTERVAL increased to 0.3s to safely avoid Kraken 429s.
+
+
+"""
+import numpy as np
+import pandas as pd
+import asyncio
+import aiohttp
+import time
+import logging
+import sys
+import hashlib
+import hmac
+import base64
+import urllib.parse
+import json
+import os
+import math
+import argparse
+import signal
+import threading
+from collections import deque
+from typing import Dict, Any, Optional, List, Tuple
+
+# ======== ML DEPENDENCIES ========
+try:
+    from sklearn.ensemble import HistGradientBoostingClassifier, GradientBoostingRegressor
+    from sklearn.preprocessing import RobustScaler
+    from sklearn.pipeline import Pipeline
+    from sklearn.model_selection import RandomizedSearchCV, TimeSeriesSplit
+    from scipy.stats import randint, uniform
+    import joblib
+    HAS_ML = True
+except ImportError:
+    HAS_ML = False
+    logging.warning("sklearn/scipy/joblib missing. ML disabled.")
+
+# ======== ANSI COLOR CODES ========
+BORDER = "\033[95m"; TITLE  = "\033[31m"; SUB    = "\033[93m"
+NUM    = "\033[32m"; PROF_P = "\033[92m"; PROF_N = "\033[91m"; RESET  = "\033[0m"
+logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s: %(message)s')
+
+# ========================================
+# CONTROL PANEL / CONFIGURATION (HARDCODED)
+# ========================================
+API_KEY = "k4tyFu4yJWlXCoCsVK5MJ69xSz+0GTLoSZt6LFFw0oHy8xHPgEBM4JD3"
+API_SECRET = "cshHtSos2aeh3tWR4nQyPFn9CBVURKu7e919GWBnz1ir0LXi3QK5+AFMU5isr4UFwPCCXY0oB5FuIJI7IxHsxg=="
+if API_KEY == "_____" or API_SECRET == "_____":
+    raise ValueError("Replace the placeholder API keys with your Kraken keys.")
+
+# --- TRADING CONFIG ---
+TRADING_PAIR = "XMRUSD"
+KRAKEN_PAIR = TRADING_PAIR
+BASE_INVESTMENT = 11.11
+FEE_RATE = 0.00365
+BOND_DECIMALS = 8      # the number of decimals to keep track of
+MIN_PROFIT = 0.11
+MIN_ORDER_USD = 10.0
+MAX_SLIPPAGE_PCT = 0.08  # 0.01 = 1% slip into negitive before stop loss trigger
+ORDERBOOK_DEPTH_LEVELS = 100
+
+# --- ZONE & RISK CONFIG (THE TOGGLE) ---
+USE_STATIC_ZONES = True      
+ZONE_BUFFER = 5.22           
+SELL_ZONE_EXTRA = 38.75      
+BUY_ZONE_EXTRA = 38.75       
+
+#------------------------------------
+
+ATR_PERIOD = 30      # shouldnt be more than 30 this is a short term lookback in minutes
+ATR_STOP_MULT = 3.0  # stop loss set as a percential from atr_period
+ATR_TP_MULT = 2.7    # take profit as a percential from atr_period        
+ZONE_ATR_MULT = 2.6  # the zone machine should not be higher than 3 
+
+MAX_HOLD_TIME_SEC = 7712800  # how long to keep an open order (will sell after timmer runs out)
+PRICE_CHECK_INTERVAL = 15    # beep every 15 seconds
+ZONE_OUTSIDE_TIMEOUT = 180   # refresh after price leaves zone for ___seconds
+AVG_SHIFT_PCT = 0.04         
+MEDIAN_LOOKBACK = 300        # 300 for 5 hours
+AUTO_COOLDOWN_SEC = 120
+ENTRY_RANGE_PCT = 0.005
+
+# --- SWING HEALTH CONFIG ---
+SWING_CONFIRMATION_PCT = 0.002
+BOUNCE_THRESHOLD_PCT = 0.005
+MAX_SPREAD_PCT = 0.005
+
+# --- PLOTTING / ML FEATURE CONFIG ---
+BOLLINGER_PERIOD = 50
+BOLLINGER_STD = 2.0
+IQR_ML_LOOKBACK = 60
+
+# --- SPRING TRAP CONFIG ---
+SPRING_LOOKBACK = 20
+SPRING_MOMENTUM_WINDOW = 5
+SPRING_VOLUME_WINDOW = 20
+
+# --- KELLY SIZING CONFIG ---
+USE_KELLY_SIZING = True
+KELLY_LOOKBACK_TRADES = 50
+MAX_KELLY_INCREASE_PCT = 0.05
+KELLY_MIN_REDUCE_PCT = 0.0
+
+# --- MACD PARAMETERS ---
+MACD_FAST = 12
+MACD_SLOW = 26
+MACD_SIGNAL = 9
+
+# --- ML CONFIGURATION ---
+ML_ENABLED = HAS_ML
+ML_CONFIDENCE = 0.42
+ML_RETRAIN = 50
+ML_MIN_SAMPLES = 100
+ML_MAX_SAMPLES = 250
+ML_TUNING_ITERATIONS = 10
+ML_WF_SPLITS = 5
+
+# --- BACKTEST CONFIG ---
+BACKTEST_CANDLES = 10080
+
+# --- CIRCUIT BREAKER & STATE ---
+MAX_CONSECUTIVE_FAILURES = 10
+ML_PATH = "ml_models/"
+STATE_FILE = "bot_state.json"
+OB_CACHE_SEC = 5.0
+API_URL = "https://api.kraken.com"
+API_VERSION = "0"
+EPS = 1e-8
+VOL_TREND_LOOKBACK = 20
+ZDEP_MAX = 0.5
+# [FIX 4] Increased to 0.3 to safely avoid Kraken public rate limits (429s)
+MIN_API_INTERVAL = 0.3 
+
+# =====================================
+# GLOBAL STATE & CONCURRENCY PRIMITIVES
+# =====================================
+active_position = False
+consecutive_failures = 0
+entry_price = 0.0
+token_amount = 0.0
+last_trade_time = 0
+last_trade_type = "NONE"
+trading_paused = False
+highest_price_since_entry = 0.0
+last_trend = "UNKNOWN"
+
+# [FIX 2 & 3] Concurrency primitives
+cli_input_queue = []
+cli_lock = threading.Lock()
+trade_lock = asyncio.Lock() # Prevents manual/auto trade state races
+
+# ========================== NON-BLOCKING CLI (SINGLE READER) ==========================
+def cli_listener():
+    """Runs in a background daemon thread. SOLE reader of stdin to prevent races."""
+    while True:
+        try:
+            cmd = input()
+            with cli_lock:
+                cli_input_queue.append(cmd.strip().lower())
+        except EOFError:
+            break
+        except Exception:
+            break
+
+def check_cli_input() -> Optional[str]:
+    """Checks the queue instantly. Returns None if empty."""
+    with cli_lock:
+        if cli_input_queue:
+            return cli_input_queue.pop(0)
+    return None
+
+# ========================== ASYNC API CLIENT ==========================
+class KrakenAPI:
+    def __init__(self):
+        self.last_call = 0.0
+        self.ob_cache = None
+        self.ob_cache_time = 0.0
+        self.lock = asyncio.Lock()
+
+    async def rate_limit(self):
+        async with self.lock:
+            elapsed = time.time() - self.last_call
+            if elapsed < MIN_API_INTERVAL:
+                await asyncio.sleep(MIN_API_INTERVAL - elapsed)
+            self.last_call = time.time()
+
+    async def get_ticker(self, session):
+        await self.rate_limit()
+        try:
+            async with session.get(f'{API_URL}/{API_VERSION}/public/Ticker?pair={KRAKEN_PAIR}', timeout=aiohttp.ClientTimeout(total=5)) as r:
+                data = await r.json()
+                if 'error' not in data or not data['error']:
+                    return float(data['result'][list(data['result'].keys())[0]]['c'][0])
+        except Exception as e:
+            logging.error(f"Ticker error: {e}")
+        return None
+
+    async def get_ohlc(self, session, interval=1, lookback=MEDIAN_LOOKBACK):
+        await self.rate_limit()
+        try:
+            params = {'pair': KRAKEN_PAIR, 'interval': interval}
+            async with session.get(f"{API_URL}/{API_VERSION}/public/OHLC", params=params, timeout=aiohttp.ClientTimeout(total=10)) as r:
+                data = await r.json()
+                if 'error' in data and data['error']: return []
+                pk = list(data['result'].keys())[0]
+                candles = [{'timestamp': float(x[0]), 'high': float(x[2]), 'low': float(x[3]), 'close': float(x[4]), 'volume': float(x[5])} for x in data['result'][pk]]
+                return candles[-lookback:] if len(candles) > lookback else candles
+        except Exception as e:
+            logging.error(f"OHLC error: {e}")
+        return []
+
+    async def get_order_book(self, session, count=ORDERBOOK_DEPTH_LEVELS):
+        now = time.time()
+        if self.ob_cache and (now - self.ob_cache_time) < OB_CACHE_SEC:
+            return self.ob_cache
+        await self.rate_limit()
+        try:
+            params = {'pair': KRAKEN_PAIR, 'count': min(count, 500)}
+            async with session.get(f"{API_URL}/{API_VERSION}/public/Depth", params=params, timeout=aiohttp.ClientTimeout(total=10)) as r:
+                data = await r.json()
+                if 'error' in data and data['error']: return None
+                pk = list(data['result'].keys())[0]
+                ob = data['result'][pk]
+                result = {'bids': [(float(p), float(v)) for p, v, *_ in ob.get('bids', [])], 'asks': [(float(p), float(v)) for p, v, *_ in ob.get('asks', [])]}
+                self.ob_cache = result
+                self.ob_cache_time = now
+                return result
+        except Exception as e:
+            logging.error(f"OB error: {e}")
+        return None
+
+    async def kraken_req(self, session, path, data):
+        await self.rate_limit()
+        h = {'API-Key': API_KEY}
+        sec = API_SECRET.strip().replace('\n', '').replace(' ', '')
+        if len(sec) % 4: sec += '=' * (4 - len(sec) % 4)
+        
+        for a in range(3):
+            try:
+                n = str(int(time.time() * 1000))
+                data['nonce'] = n
+                msg = path.encode() + hashlib.sha256((n + urllib.parse.urlencode(data)).encode()).digest()
+                h['API-Sign'] = base64.b64encode(hmac.new(base64.b64decode(sec), msg, hashlib.sha512).digest()).decode()
+                
+                async with session.post(API_URL + path, data=data, headers=h, timeout=aiohttp.ClientTimeout(total=10)) as r:
+                    if r.status == 429:
+                        await asyncio.sleep(min(60, 2 ** a + 1))
+                        continue
+                    return await r.json()
+            except Exception as e:
+                logging.error(f"Private API error: {e}")
+                await asyncio.sleep(2 ** a)
+        return {'error': ['Max retries']}
+
+    async def place_order(self, session, otype, amt, price, ot='market', p2=None):
+        amt = round(amt, 4) if price < 1.0 else round(amt, BOND_DECIMALS)
+        d = {'ordertype': ot, 'type': otype, 'volume': str(amt), 'pair': KRAKEN_PAIR, 'validate': 'false'}
+        if ot == 'limit': d['price'] = str(round(price, 8))
+        elif ot == 'stop-loss-limit': d['price'] = str(round(price, 8)); d['price2'] = str(round(p2, 8))
+        return await self.kraken_req(session, f'/{API_VERSION}/private/AddOrder', d)
+        
+    async def fetch_ohlc_history(self, session, total_candles, interval=1):
+        collected = {}
+        since = int(time.time()) - total_candles * interval * 60
+        max_pages = (total_candles // 720) + 3
+        for _ in range(max_pages):
+            await self.rate_limit()
+            try:
+                params = {'pair': KRAKEN_PAIR, 'interval': interval, 'since': since}
+                async with session.get(f"{API_URL}/{API_VERSION}/public/OHLC", params=params, timeout=aiohttp.ClientTimeout(total=15)) as r:
+                    data = await r.json()
+                    if 'error' in data and data['error']: break
+                    pk = list(data['result'].keys())[0]
+                    batch = data['result'][pk]
+                    if not batch: break
+                    for x in batch: collected[float(x[0])] = {'timestamp': float(x[0]), 'high': float(x[2]), 'low': float(x[3]), 'close': float(x[4]), 'volume': float(x[5])}
+                    last_ts = float(batch[-1][0])
+                    since = int(last_ts + interval * 60)
+                    if len(batch) < 2: break
+            except Exception as e:
+                logging.error(f"History fetch error: {e}")
+                break
+            await asyncio.sleep(0.5)
+        ordered = [collected[k] for k in sorted(collected)]
+        return ordered[-total_candles:]
+
+async def get_valid_kraken_pair(session, api, pair):
+    variations = [pair, f"X{pair}", f"{pair}Z", f"X{pair}Z", pair.replace("USD", "ZUSD"), f"X{pair.replace('USD', '')}ZUSD"]
+    for variation in variations:
+        try:
+            await api.rate_limit()
+            async with session.get(f'{API_URL}/{API_VERSION}/public/Ticker?pair={variation}', timeout=aiohttp.ClientTimeout(total=5)) as r:
+                data = await r.json()
+                if 'error' not in data or not data['error']:
+                    if variation != pair: logging.info(f"Resolved pair {pair} to {variation}")
+                    return variation
+        except Exception: continue
+    return pair
+
+# ========================== SWING HEALTH TRACKER ==========================
+class SwingHealthTracker:
+    def __init__(self):
+        self.drop_anchor = None; self.bounce_high = None; self.second_low = None; self.healthy_buy_ready = False
+        self.rise_anchor = None; self.bounce_low = None; self.second_high = None; self.healthy_sell_ready = False
+        self.spread_history = deque(maxlen=20)
+
+    def update(self, price: float, ob: Optional[Dict], ohlc: List[Dict]) -> None:
+        if not ohlc or len(ohlc) < 10 or not ob: return
+        if ob['bids'] and ob['asks']:
+            current_spread = (ob['asks'][0][0] - ob['bids'][0][0]) / price
+            self.spread_history.append(current_spread)
+            
+        recent_lows = [x['low'] for x in ohlc[-10:]]
+        recent_highs = [x['high'] for x in ohlc[-10:]]
+        current_low = min(recent_lows); current_high = max(recent_highs)
+
+        if self.drop_anchor is None or current_low < self.drop_anchor * 0.995:
+            self.drop_anchor = current_low; self.bounce_high = None; self.second_low = None; self.healthy_buy_ready = False
+        if self.drop_anchor and current_high > self.drop_anchor * (1 + BOUNCE_THRESHOLD_PCT):
+            if self.bounce_high is None or current_high > self.bounce_high: self.bounce_high = current_high
+        if self.bounce_high and current_low < self.bounce_high * 0.995:
+            if self.second_low is None or current_low < self.second_low: self.second_low = current_low
+        if self.second_low and self.second_low > self.drop_anchor * (1 + SWING_CONFIRMATION_PCT):
+            avg_spread = sum(self.spread_history) / len(self.spread_history) if self.spread_history else 0.01
+            if avg_spread < MAX_SPREAD_PCT: self.healthy_buy_ready = True
+
+        if self.rise_anchor is None or current_high > self.rise_anchor * 1.005:
+            self.rise_anchor = current_high; self.bounce_low = None; self.second_high = None; self.healthy_sell_ready = False
+        if self.rise_anchor and current_low < self.rise_anchor * (1 - BOUNCE_THRESHOLD_PCT):
+            if self.bounce_low is None or current_low < self.bounce_low: self.bounce_low = current_low
+        if self.bounce_low and current_high > self.bounce_low * 1.005:
+            if self.second_high is None or current_high > self.second_high: self.second_high = current_high
+        if self.second_high and self.second_high < self.rise_anchor * (1 - SWING_CONFIRMATION_PCT):
+            avg_spread = sum(self.spread_history) / len(self.spread_history) if self.spread_history else 0.01
+            if avg_spread < MAX_SPREAD_PCT: self.healthy_sell_ready = True
+
+# ========================== MATH & INDICATORS ==========================
+def calc_profit(entry: float, exit_p: float, amt: float) -> float:
+    if entry and exit_p and amt: return (amt * exit_p * (1 - FEE_RATE)) - (amt * entry * (1 + FEE_RATE))
+    return 0.0
+
+def simulate_fill(side: str, amt: float, ob: Dict) -> Tuple:
+    if not ob: return False, None, None, 0
+    levels = ob['asks'] if side == 'buy' else ob['bids']
+    levels = sorted(levels, key=lambda x: x[0]) if side == 'buy' else sorted(levels, key=lambda x: -x[0])
+    cum, used, cons = 0.0, 0.0, 0
+    for p, a in levels:
+        take = min(a, amt - cum); used += take * p; cum += take; cons += 1
+        if cum >= amt - EPS: break
+    if cum >= amt - EPS: return (True, used / amt if cum > 0 else 0, used, cons)
+    return (False, None, None, cons)
+
+def dyn_size(price: float, side: str, ob: Dict, max_inv: float = BASE_INVESTMENT) -> Tuple:
+    if not ob: return 0, None, None
+    levels = ob['asks'] if side == 'buy' else ob['bids']
+    total = sum(v for _, v in levels)
+    if total == 0: return 0, None, None
+    tgt = max_inv / price; low, high = 0.0, min(tgt, total)
+    best, bp, bs = 0.0, price, 0.0
+    for _ in range(20):
+        mid = (low + high) / 2
+        if mid < EPS: break
+        f, ep, _, _ = simulate_fill(side, mid, ob)
+        if f:
+            sl = abs(ep - price) / price
+            if sl <= MAX_SLIPPAGE_PCT: best, bp, bs = mid, ep, sl; low = mid
+            else: high = mid
+        else: high = mid
+    if best * bp >= MIN_ORDER_USD:
+        rounded = round(best, 4) if bp < 1.0 else round(best, BOND_DECIMALS)
+        if rounded > 0: return (rounded, bp, bs)
+    return (0, None, None)
+
+def calc_macd(ohlc: List[Dict], f: int = MACD_FAST, s: int = MACD_SLOW, sig: int = MACD_SIGNAL) -> Tuple:
+    if len(ohlc) < s + sig: return None, None, None
+    closes = pd.Series([x['close'] for x in ohlc])
+    ema_fast = closes.ewm(span=f, adjust=False).mean()
+    ema_slow = closes.ewm(span=s, adjust=False).mean()
+    macd_line = ema_fast - ema_slow
+    signal_line = macd_line.ewm(span=sig, adjust=False).mean()
+    histogram = macd_line - signal_line
+    return float(macd_line.iloc[-1]), float(signal_line.iloc[-1]), float(histogram.iloc[-1])
+
+def calc_bollinger(ohlc: List[Dict], period: int = BOLLINGER_PERIOD, num_std: float = BOLLINGER_STD) -> Tuple:
+    if not ohlc or len(ohlc) < period: return None, None, None
+    closes = np.array([x['close'] for x in ohlc[-period:]])
+    mid = np.mean(closes); std = np.std(closes)
+    return mid, mid + num_std * std, mid - num_std * std
+
+def calc_iqr(ohlc: List[Dict], lookback: int = IQR_ML_LOOKBACK) -> Tuple:
+    if not ohlc or len(ohlc) < lookback: return None, None, None
+    closes = np.array([x['close'] for x in ohlc[-lookback:]])
+    q1 = np.percentile(closes, 25); q3 = np.percentile(closes, 75)
+    return q1, q3, q3 - q1
+
+def calc_spring_trap(ohlc: List[Dict], price: float) -> float:
+    if not ohlc or len(ohlc) < SPRING_LOOKBACK: return 0.5
+    scores = []
+    _, _, bb_lower = calc_bollinger(ohlc)
+    if bb_lower is not None and bb_lower > 0:
+        compression = max(0.0, min(1.0, 1.0 - (price - bb_lower) / (bb_lower * 0.02 + EPS)))
+        scores.append(compression)
+    if len(ohlc) >= SPRING_MOMENTUM_WINDOW + 1:
+        recent = np.array([x['close'] for x in ohlc[-SPRING_MOMENTUM_WINDOW - 1:]])
+        mom = (recent[-1] - recent[0]) / recent[0]
+        scores.append(min(1.0, abs(mom) / 0.005) if mom < 0 else 0.0)
+    if len(ohlc) >= SPRING_VOLUME_WINDOW:
+        vols = np.array([x['volume'] for x in ohlc[-SPRING_VOLUME_WINDOW:]])
+        if np.mean(vols) > 0:
+            half = len(vols) // 2
+            vol_trend = (np.mean(vols[half:]) - np.mean(vols[:half])) / (np.mean(vols) + EPS)
+            scores.append(min(1.0, abs(vol_trend)) if vol_trend < 0 else 0.0)
+    if not scores: return 0.5
+    weights = [0.4, 0.35, 0.25][:len(scores)]
+    return max(0.0, min(1.0, sum(s * w for s, w in zip(scores, weights))))
+
+def calculate_all_features(price: float, zm: Any, trend: str, ob: Optional[Dict], pos: Dict, ohlc: List[Dict]) -> Dict[str, float]:
+    features: Dict[str, float] = {}
+    if ohlc and len(ohlc) >= 10:
+        closes = np.array([x['close'] for x in ohlc])
+        features['mom5'] = (closes[-1] - closes[-5]) / (closes[-5] + EPS)
+        features['mom10'] = (closes[-1] - closes[-10]) / (closes[-10] + EPS) if len(closes) >= 10 else 0.0
+        
+        if len(ohlc) >= VOL_TREND_LOOKBACK:
+            vols = np.array([x['volume'] for x in ohlc[-VOL_TREND_LOOKBACK:]])
+            half = len(vols) // 2
+            features['volTrend'] = (np.mean(vols[half:]) - np.mean(vols[:half])) / (np.mean(vols) + EPS)
+            features['vol'] = float(vols[-1])
+        else: features['volTrend'] = 0.0; features['vol'] = float(ohlc[-1]['volume'])
+    else: features['mom5'] = features['mom10'] = features['vol'] = features['volTrend'] = 0.0
+
+    zone = zm.zone(price) if zm else 'OUTSIDE'
+    features['zBuy'] = 1.0 if zone == 'BUY' else 0.0
+    features['zSell'] = 1.0 if zone == 'SELL' else 0.0
+    features['zNeu'] = 1.0 if zone == 'NEUTRAL' else 0.0
+    if zone == 'BUY' and zm and zm.buy_zone: features['zDep'] = abs(price - zm.buy_zone[1]) / price if price > 0 else 0.0
+    elif zone == 'SELL' and zm and zm.sell_zone: features['zDep'] = abs(price - zm.sell_zone[0]) / price if price > 0 else 0.0
+    else: features['zDep'] = 0.0
+
+    features['tUp'] = 1.0 if trend == "UP" else 0.0
+    features['tDn'] = 1.0 if trend == "DOWN" else 0.0
+
+    if ob:
+        bids = ob.get('bids', [])[:20]; asks = ob.get('asks', [])[:20]
+        if bids and asks:
+            features['sprd'] = (asks[0][0] - bids[0][0]) / price if price > 0 else 0.0
+            bid_vol = sum(v for _, v in bids); ask_vol = sum(v for _, v in asks)
+            features['imb'] = (bid_vol - ask_vol) / (bid_vol + ask_vol + EPS)
+            features['liq'] = (bid_vol + ask_vol) / 1000.0
+        else: features['sprd'] = features['imb'] = features['liq'] = 0.0
+    else: features['sprd'] = features['imb'] = features['liq'] = 0.0
+
+    if pos.get('active'):
+        features['pnl'] = calc_profit(pos['entry'], price, pos['amt']) if pos.get('amt') else 0.0
+        features['hold'] = (time.time() - pos['time']) / 3600.0 if pos.get('time') else 0.0
+    else: features['pnl'] = features['hold'] = 0.0
+
+    features['spring'] = calc_spring_trap(ohlc, price)
+    for k, v in features.items():
+        if isinstance(v, float) and (math.isnan(v) or math.isinf(v)): features[k] = 0.0
+    return features
+
+# ========================== LOGIC-FIRST FILTERS ==========================
+def pre_ml_filters(features: Dict[str, float], price: float, zm: Any, ob: Optional[Dict], pos: Dict, ml: Any = None, health_tracker: Any = None) -> Tuple[bool, bool, str]:
+    if features['volTrend'] < -0.5 and (features['vol'] * price) < 1000: return False, False, "Low volume (USD) + declining"
+    if features['zBuy'] == 1.0 and features['mom5'] < -0.001: return False, False, "Buy zone but negative momentum"
+    if features['zSell'] == 1.0 and features['mom5'] > 0.001: return False, False, "Sell zone but positive momentum"
+    
+    if features['spring'] > 0.7 and features['zBuy'] == 1.0:
+        if health_tracker and health_tracker.healthy_buy_ready: pass
+        else: return False, False, "Spring trap: waiting for 2nd higher low confirmation"
+        
+    if features['liq'] < 50.0 and features['sprd'] > 0.005: return False, False, "Thin book + wide spread"
+    if features['tUp'] == 1.0 and features['mom10'] < -0.002: return False, False, "MACD up but 10-candle momentum down"
+
+    if pos.get('active'):
+        entry_val = pos.get('entry', 0) * pos.get('amt', 0)
+        if ml and ml.check_ml_stop_loss(pos['entry'], price, features['pnl']): return False, True, "ML Early Stop Loss"
+        if features['spring'] > 0.8 and features['volTrend'] < -0.3: return False, True, "Spring + volume decline = exit"
+        if zm and zm.sell_sig(price) and features['pnl'] >= MIN_PROFIT: return False, True, "Zone Sell + Min Profit"
+        if features['mom5'] < 0 and features['pnl'] > 0.05 * entry_val: return False, True, "Take Profit (5%) + Momentum Stall"
+
+    if zm and zm.buy_sig(price):
+        if features.get('zDep', 0.0) > ZDEP_MAX: return False, False, "Too deep in buy zone"
+        buy_confidence = 0.0
+        buy_confidence += max(0.0, min(1.0, (features['mom5'] + 0.01) * 50.0)) * 0.3
+        buy_confidence += (1 - features['spring']) * 0.4
+        buy_confidence += max(0.0, min(1.0, features['volTrend'] + 0.5)) * 0.2
+        buy_confidence += max(0.0, min(1.0, features['imb'] + 0.5)) * 0.1
+        if buy_confidence > 0.5: return True, False, f"Zone buy + confidence {buy_confidence:.2f}"
+        
+    return False, False, "No signal"
+
+def trade_decision(features: Dict[str, float], price: float, zm: Any, ob: Optional[Dict], pos: Dict, ml: Any, health_tracker: Any = None) -> Tuple[bool, bool, str]:
+    should_buy, should_sell, logic_reason = pre_ml_filters(features, price, zm, ob, pos, ml, health_tracker)
+    if ml and ml.trained:
+        entry_prob = ml.pred_entry(features)
+        exit_pred = ml.pred_exit(features)
+        if should_buy and entry_prob < ML_CONFIDENCE:
+            logging.info(f"ML VETO: Buy blocked (prob={entry_prob:.3f} < {ML_CONFIDENCE})")
+            should_buy = False
+        if should_sell and exit_pred is not None:
+            current_profit = features.get('pnl', 0.0)
+            if current_profit > 0 and exit_pred > current_profit * 1.2:
+                logging.info(f"ML VETO: Sell blocked (exit_pred={exit_pred:.2f} > current={current_profit:.2f} * 1.2)")
+                should_sell = False
+            elif exit_pred < current_profit * 0.5:
+                logging.info(f"ML BOOST: Sell encouraged (exit_pred={exit_pred:.2f})")
+    return should_buy, should_sell, logic_reason
+
+# ========================== ML ADVISOR ==========================
+class MLAdvisor:
+    def __init__(self):
+        self.entry_model = None; self.exit_model = None; self.scaler = RobustScaler()
+        self.hist = deque(maxlen=100); self.trades = []; self.trained = False
+        self.best_entry_params = {}; self.best_exit_params = {}
+        self.fnames = ['mom5', 'mom10', 'vol', 'zBuy', 'zSell', 'zNeu', 'zDep', 'tUp', 'tDn', 'sprd', 'imb', 'liq', 'pnl', 'hold', 'spring', 'volTrend']
+        self._load()
+
+    def _vec(self, f: Dict) -> np.ndarray:
+        missing = [name for name in self.fnames if name not in f]
+        if missing: logging.warning(f"Missing features in prediction: {missing}. Defaulting to 0.0")
+        return np.array([[f.get(name, 0.0) for name in self.fnames]])
+
+    def pred_entry(self, f: Dict) -> float:
+        if not self.trained or self.entry_model is None: return 0.9
+        try:
+            proba = self.entry_model.predict_proba(self.scaler.transform(self._vec(f)))
+            if proba.shape[1] < 2: return 0.9
+            return float(proba[0][1])
+        except Exception as e:
+            logging.error(f"ML entry prediction failed: {e}")
+            return 0.9
+
+    def pred_exit(self, f: Dict) -> Optional[float]:
+        if not self.trained or self.exit_model is None: return None
+        try: return float(self.exit_model.predict(self.scaler.transform(self._vec(f)))[0])
+        except Exception as e:
+            logging.error(f"ML exit prediction failed: {e}")
+            self.trained = False; return None
+
+    def check_ml_stop_loss(self, entry_price: float, current_price: float, current_profit: float) -> bool:
+        if not self.trained or len(self.trades) < ML_MIN_SAMPLES or entry_price == 0: return False
+        loss_pct = (entry_price - current_price) / entry_price
+        if 0.02 <= loss_pct <= 0.13 and self.hist:
+            last = self.hist[-1]
+            if last.get('spring', 0.5) > 0.7 and current_profit < 0: return True
+            if last.get('volTrend', 0.0) < -0.5 and current_profit < 0: return True
+        return False
+
+    def record(self, ef: Dict, ep: float, xp: float, amt: float) -> None:
+        p = calc_profit(ep, xp, amt)
+        self.trades.append({'f': ef.copy(), 'p': p, 'l': 1 if p >= MIN_PROFIT else 0})
+        if len(self.trades) > ML_MAX_SAMPLES: self.trades = self.trades[-ML_MAX_SAMPLES:]
+        if len(self.trades) % ML_RETRAIN == 0 or len(self.trades) == ML_MIN_SAMPLES:
+            with open("ml_trade_samples.log", "a") as f: f.write(f"{time.time()},{p},{1 if p >= MIN_PROFIT else 0},{json.dumps(ef)}\n")
+            if len(self.trades) >= ML_MIN_SAMPLES and len(self.trades) % ML_RETRAIN == 0: self._train()
+
+    def _entry_pipeline(self, params: Dict = None) -> Pipeline:
+        p = params or {}
+        return Pipeline([('scaler', RobustScaler()), ('model', HistGradientBoostingClassifier(max_iter=p.get('max_iter', 100), max_leaf_nodes=p.get('max_leaf_nodes', 15), learning_rate=p.get('learning_rate', 0.08), l2_regularization=p.get('l2_regularization', 1.0), random_state=42))])
+
+    def _exit_pipeline(self, params: Dict = None) -> Pipeline:
+        p = params or {}
+        return Pipeline([('scaler', RobustScaler()), ('model', GradientBoostingRegressor(n_estimators=p.get('n_estimators', 100), learning_rate=p.get('learning_rate', 0.08), max_depth=p.get('max_depth', 3), random_state=42))])
+
+    def walk_forward_validate(self, X: np.ndarray, y_entry: np.ndarray, y_exit: np.ndarray) -> Optional[Dict]:
+        tscv = TimeSeriesSplit(n_splits=ML_WF_SPLITS); accs, rmses = [], []; skipped_folds = 0
+        for train_idx, test_idx in tscv.split(X):
+            X_tr, X_te = X[train_idx], X[test_idx]
+            ye_tr, ye_te = y_entry[train_idx], y_entry[test_idx]
+            yx_tr, yx_te = y_exit[train_idx], y_exit[test_idx]
+            if len(np.unique(ye_tr)) < 2 or len(test_idx) == 0: skipped_folds += 1; continue
+            pe = self._entry_pipeline(self.best_entry_params); pe.fit(X_tr, ye_tr); accs.append(float(np.mean(pe.predict(X_te) == ye_te)))
+            px = self._exit_pipeline(self.best_exit_params); px.fit(X_tr, yx_tr); pred = px.predict(X_te); rmses.append(float(np.sqrt(np.mean((pred - yx_te) ** 2))))
+        if skipped_folds == ML_WF_SPLITS or not accs or not rmses: return None
+        wf = {'folds': len(accs), 'entry_accuracy_oos': float(np.mean(accs)), 'exit_rmse_oos': float(np.mean(rmses))}
+        if wf['entry_accuracy_oos'] < 0.6 or wf['exit_rmse_oos'] > 0.5: return None
+        return wf
+
+    def _train(self) -> None:
+        if len(self.trades) < ML_MIN_SAMPLES: return
+        X = np.array([self._vec(t['f'])[0] for t in self.trades])
+        y_entry = np.array([t['l'] for t in self.trades]); y_exit = np.array([t['p'] for t in self.trades])
+        if len(np.unique(y_entry)) < 2: return
+        
+        entry_search = RandomizedSearchCV(self._entry_pipeline(), param_distributions={'model__max_iter': randint(50, 200), 'model__max_leaf_nodes': randint(7, 31), 'model__learning_rate': uniform(0.02, 0.15), 'model__l2_regularization': uniform(0.0, 5.0)}, n_iter=ML_TUNING_ITERATIONS, cv=TimeSeriesSplit(3), scoring='accuracy', random_state=42, n_jobs=-1)
+        entry_search.fit(X, y_entry); self.best_entry_params = entry_search.best_params_
+        
+        exit_search = RandomizedSearchCV(self._exit_pipeline(), param_distributions={'model__n_estimators': randint(50, 200), 'model__learning_rate': uniform(0.01, 0.2), 'model__max_depth': randint(2, 6)}, n_iter=ML_TUNING_ITERATIONS, cv=TimeSeriesSplit(3), scoring='neg_mean_squared_error', random_state=42, n_jobs=-1)
+        exit_search.fit(X, y_exit); self.best_exit_params = exit_search.best_params_
+        
+        wf = self.walk_forward_validate(X, y_entry, y_exit)
+        if wf is None: return
+        
+        final_entry = self._entry_pipeline(self.best_entry_params).fit(X, y_entry)
+        final_exit = self._exit_pipeline(self.best_exit_params).fit(X, y_exit)
+        self.scaler = final_entry.named_steps['scaler']; self.entry_model = final_entry.named_steps['model']; self.exit_model = final_exit.named_steps['model']
+        self.trained = True
+        try:
+            os.makedirs(ML_PATH, exist_ok=True)
+            joblib.dump(self.entry_model, os.path.join(ML_PATH, 'entry_model.pkl'))
+            joblib.dump(self.exit_model, os.path.join(ML_PATH, 'exit_model.pkl'))
+            joblib.dump(self.scaler, os.path.join(ML_PATH, 'scaler.pkl'))
+        except Exception as e: logging.error(f"Failed to save ML models: {e}")
+
+    def _load(self) -> None:
+        try:
+            ep = os.path.join(ML_PATH, 'entry_model.pkl'); xp = os.path.join(ML_PATH, 'exit_model.pkl'); sp = os.path.join(ML_PATH, 'scaler.pkl')
+            if os.path.exists(ep) and os.path.exists(xp) and os.path.exists(sp):
+                self.entry_model = joblib.load(ep); self.exit_model = joblib.load(xp); self.scaler = joblib.load(sp)
+                self.trained = True; logging.info("Loaded existing ML models.")
+        except Exception: pass
+
+# ========================== KELLY SIZING ==========================
+def get_kelly_bet(ml: Any) -> float:
+    if not USE_KELLY_SIZING: return BASE_INVESTMENT
+    if not ml or len(ml.trades) < KELLY_LOOKBACK_TRADES: return BASE_INVESTMENT
+    recent = list(ml.trades)[-KELLY_LOOKBACK_TRADES:]
+    wins = [t['p'] for t in recent if t['l'] == 1]; losses = [t['p'] for t in recent if t['l'] == 0]
+    if not wins or not losses: return BASE_INVESTMENT
+    win_rate = len(wins) / len(recent); avg_win = np.mean(wins); avg_loss = abs(np.mean(losses))
+    if avg_loss == 0: return BASE_INVESTMENT
+    b = avg_win / avg_loss; p, q = win_rate, 1 - win_rate
+    kelly_f = (b * p - q) / b
+    safe_f = max(KELLY_MIN_REDUCE_PCT, min(kelly_f * 0.5, MAX_KELLY_INCREASE_PCT))
+    bet_size = BASE_INVESTMENT * (1 + safe_f)
+    if bet_size < MIN_ORDER_USD: return 0
+    return bet_size
+
+# ========================== ZONE MACHINE ==========================
+class ZoneMachine:
+    def __init__(self):
+        self.buy_zone = None; self.sell_zone = None; self.neutral_zone = None; self.median = 0.0; self.last_rebuild_time = 0
+        self.buy_prices = deque(maxlen=250); self.sell_prices = deque(maxlen=250)
+
+    def _get_atr(self, ohlc: List[Dict]) -> float:
+        if len(ohlc) < ATR_PERIOD + 1: return 0.0
+        highs = np.array([x['high'] for x in ohlc])
+        lows = np.array([x['low'] for x in ohlc])
+        closes = np.array([x['close'] for x in ohlc])
+        tr1 = highs - lows
+        tr2 = np.abs(highs - np.roll(closes, 1))
+        tr3 = np.abs(lows - np.roll(closes, 1))
+        tr = np.maximum(tr1, np.maximum(tr2, tr3))
+        tr[0] = tr1[0]
+        return float(np.mean(tr[-ATR_PERIOD:]))
+
+    def init(self, ohlc: List[Dict]) -> bool:
+        if not ohlc or len(ohlc) < 10: return False
+        self.median = np.median([x['close'] for x in ohlc])
+        
+        if USE_STATIC_ZONES:
+            self.neutral_zone = (self.median - ZONE_BUFFER, self.median + ZONE_BUFFER)
+            self.buy_zone = (self.median - ZONE_BUFFER - BUY_ZONE_EXTRA, self.median - ZONE_BUFFER)
+            self.sell_zone = (self.median + ZONE_BUFFER, self.median + ZONE_BUFFER + SELL_ZONE_EXTRA)
+        else:
+            atr = self._get_atr(ohlc)
+            buffer = atr * ZONE_ATR_MULT
+            self.neutral_zone = (self.median - buffer, self.median + buffer)
+            self.buy_zone = (self.median - buffer - atr * 2, self.median - buffer)
+            self.sell_zone = (self.median + buffer, self.median + buffer + atr * 2)
+            
+        self.last_rebuild_time = time.time(); return True
+
+    def zone(self, price: float) -> str:
+        if self.buy_zone and self.buy_zone[0] <= price <= self.buy_zone[1]: return 'BUY'
+        elif self.sell_zone and self.sell_zone[0] <= price <= self.sell_zone[1]: return 'SELL'
+        elif self.neutral_zone and self.neutral_zone[0] <= price <= self.neutral_zone[1]: return 'NEUTRAL'
+        return 'OUTSIDE'
+
+    def buy_sig(self, price: float) -> bool:
+        z = self.zone(price)
+        if z == 'BUY':
+            self.buy_prices.append(price)
+            avg = np.mean(self.buy_prices) if self.buy_prices else self.median
+            return abs(price - avg) / avg <= ENTRY_RANGE_PCT if avg > 0 else False
+        return False
+
+    def sell_sig(self, price: float) -> bool:
+        z = self.zone(price)
+        if z == 'SELL':
+            self.sell_prices.append(price)
+            avg = np.mean(self.sell_prices) if self.sell_prices else self.median
+            return abs(price - avg) / avg <= ENTRY_RANGE_PCT if avg > 0 else False
+        return False
+
+    def check_redefinition(self, price: float, ohlc: List[Dict]) -> bool:
+        z = self.zone(price)
+        if z == 'OUTSIDE' and time.time() - self.last_rebuild_time > ZONE_OUTSIDE_TIMEOUT:
+            if ohlc and len(ohlc) >= 60:
+                recent_med = np.median([x['close'] for x in ohlc[-20:]])
+                older_med = np.median([x['close'] for x in ohlc[-60:-20]])
+                if older_med != 0 and abs(recent_med - older_med) / older_med > AVG_SHIFT_PCT: return True
+        return False
+
+# ========================== UI & MANUAL EXECUTION ==========================
+def print_ticket(side: str, status: str, price: float, amount: float, error: str = None, txid: str = None, trade_type: str = "AUTO") -> None:
+    print(f"\n{BORDER}====== {TITLE}TRADE TICKET{BORDER} ====={RESET}", flush=True)
+    print(f"{SUB}Type:{RESET} {NUM}{side.upper()} ({trade_type}){RESET}", flush=True)
+    print(f"{SUB}Status:{RESET} {NUM}{status}{RESET}", flush=True)
+    print(f"{SUB}Price:{RESET} {NUM}${price:.4f}{RESET}", flush=True)
+    print(f"{SUB}Amount:{RESET} {NUM}{amount:.8f}{RESET}", flush=True)
+    if txid: print(f"{SUB}Kraken ID:{RESET} {NUM}{txid}{RESET}", flush=True)
+    if error: print(f"{SUB}Reason:{RESET} {PROF_N}{error}{RESET}", flush=True)
+    print(f"{SUB}Time:{RESET} {NUM}{time.strftime('%H:%M:%S')}{RESET}", flush=True)
+    print(f"{BORDER}==========================={RESET}\n", flush=True)
+
+# [FIX 3] Trade Lock prevents manual/auto state races
+async def execute_manual(session, api, side: str) -> None:
+    global active_position, entry_price, token_amount, last_trade_time, last_trade_type
+    async with trade_lock:
+        price = await api.get_ticker(session)
+        if not price: logging.error("Cannot get current price for manual execution."); return
+        if side == "b":
+            if active_position: print_ticket("BUY", "BLOCKED", price, 0.0, error="Position already active", trade_type="MANUAL"); return
+            ob = await api.get_order_book(session)
+            amt, avg_price, _ = dyn_size(price, 'buy', ob)
+            if not amt or amt * price < MIN_ORDER_USD: print_ticket("BUY", "FAILED", price, amt or 0.0, error=f"Below Kraken min order", trade_type="MANUAL"); return
+            res = await api.place_order(session, 'buy', amt, price)
+            if res and not res.get('error'):
+                active_position = True; entry_price = avg_price; token_amount = amt; last_trade_time = time.time(); last_trade_type = "MANUAL BUY"
+                txid = res.get('result', {}).get('txid', ['N/A'])[0] if isinstance(res.get('result', {}).get('txid'), list) else 'N/A'
+                print_ticket("BUY", "SUCCESS", avg_price, amt, txid=txid, trade_type="MANUAL"); save_state()
+            else:
+                err = res.get('error', ['Unknown'])[0] if isinstance(res.get('error'), list) else 'No response'
+                print_ticket("BUY", "REJECTED", price, amt, error=err, trade_type="MANUAL")
+        elif side == "s":
+            if not active_position or token_amount <= 0: print_ticket("SELL", "BLOCKED", price, 0.0, error="No active position", trade_type="MANUAL"); return
+            res = await api.place_order(session, 'sell', token_amount, price)
+            if res and not res.get('error'):
+                active_position = False; token_amount = 0.0; last_trade_time = time.time(); last_trade_type = "MANUAL SELL"
+                txid = res.get('result', {}).get('txid', ['N/A'])[0] if isinstance(res.get('result', {}).get('txid'), list) else 'N/A'
+                print_ticket("SELL", "SUCCESS", price, token_amount, txid=txid, trade_type="MANUAL"); save_state()
+            else:
+                err = res.get('error', ['Unknown'])[0] if isinstance(res.get('error'), list) else 'No response'
+                print_ticket("SELL", "REJECTED", price, token_amount, error=err, trade_type="MANUAL")
+
+def print_dash(price: float, zm: Any, trend: str, act: bool, amt: float, prof: float, lt: str, ep: float, aH: float, aL: float, aM: float, bb_mid: float, bb_upper: float, bb_lower: float, iqr_q1: float, iqr_q3: float, iqr_val: float, spring_val: float, health_tracker: Any = None) -> None:
+    z = zm.zone(price) if zm else "UNK"; pc = PROF_P if prof >= 0 else PROF_N; spent = ep * amt if act else 0.00
+    bb_pos = "N/A"
+    if bb_upper and bb_lower and bb_upper != bb_lower:
+        raw = (price - bb_lower) / (bb_upper - bb_lower); bb_pos = f"{raw:.2f}" + (" ↑" if raw > 1 else " ↓" if raw < 0 else "")
+    iqr_pos = "N/A"
+    if iqr_q1 is not None and iqr_q3 is not None and iqr_q3 != iqr_q1:
+        raw = (price - iqr_q1) / (iqr_q3 - iqr_q1); iqr_pos = f"{raw:.2f}" + (" ↑" if raw > 1 else " ↓" if raw < 0 else "")
+    spring_label = "LOOSE" if spring_val < 0.3 else "TIGHT" if spring_val > 0.7 else "MID"
+    
+    print(f"\n{BORDER}====== {TITLE}ZONES ({'STATIC' if USE_STATIC_ZONES else 'ATR'}){BORDER} ====={RESET}", flush=True)
+    if zm and hasattr(zm, 'sell_zone') and zm.sell_zone:
+        print(f"{SUB}sell:{RESET} {NUM}${zm.sell_zone[0]:.4f}{RESET} - {NUM}${zm.sell_zone[1]:.4f}{RESET}", flush=True)
+        print(f"{SUB}neutral:{RESET} {NUM}${zm.neutral_zone[0]:.4f}{RESET} - {NUM}${zm.neutral_zone[1]:.4f}{RESET}", flush=True)
+        print(f"{SUB}buy:{RESET} {NUM}${zm.buy_zone[0]:.4f}{RESET} - {NUM}${zm.buy_zone[1]:.4f}{RESET}", flush=True)
+    if health_tracker:
+        health_status = "✓ HEALTHY" if health_tracker.healthy_buy_ready else "⏳ WAITING"
+        print(f"{SUB}Swing Health:{RESET} {NUM}{health_status}{RESET}", flush=True)
+    print(f"{BORDER}====== {TITLE}PLOT OVERLAY{BORDER} ====={RESET}", flush=True)
+    print(f"{SUB}Bollinger(50,2σ):{RESET} {NUM}${bb_lower:.4f}{RESET} / {NUM}${bb_mid:.4f}{RESET} / {NUM}${bb_upper:.4f}{RESET} {SUB}| pos:{RESET} {NUM}{bb_pos}{RESET}", flush=True)
+    print(f"{SUB}IQR(60min):{RESET} {NUM}${iqr_q1:.4f}{RESET} - {NUM}${iqr_q3:.4f}{RESET} {SUB}| spread:{RESET} {NUM}${iqr_val:.4f}{RESET} {SUB}| pos:{RESET} {NUM}{iqr_pos}{RESET}", flush=True)
+    print(f"{BORDER}====== {TITLE}POSITION{BORDER} =========={RESET}", flush=True)
+    print(f"{SUB}Zone:{RESET} {NUM}{z}{RESET} {SUB}| Trend:{RESET} {NUM}{trend}{RESET} {SUB}| Spring:{RESET} {NUM}{spring_val:.2f} ({spring_label}){RESET}", flush=True)
+    print(f"{SUB}median price:{RESET} {NUM}${aM:.4f}{RESET}", flush=True)
+    print(f"{SUB}avg low:{RESET} {NUM}${aL:.4f}{RESET} {SUB}| avg high:{RESET} {NUM}${aH:.4f}{RESET}", flush=True)
+    print(f"{BORDER}====== {TITLE}MARKET STATUS{BORDER} ======{RESET}", flush=True)
+    print(f"{SUB}Current Price:{RESET} {NUM}${price:.4f}{RESET} {SUB}| last entry price:{RESET} {NUM}${ep:.4f}{RESET}", flush=True)
+    print(f"{SUB}active tokens:{RESET} {NUM}{amt:.8f}{RESET} {SUB}| spent amount:{RESET} {NUM}${spent:.2f}{RESET}", flush=True)
+    print(f"{SUB}Status:{RESET} {NUM}{'ACTIVE' if act else 'WAITING'}{RESET} {SUB}| Last Action:{RESET} {NUM}{lt}{RESET}", flush=True)
+    print(f"{pc}profit margin: {prof:+.2f}{RESET}", flush=True)
+    print(f"{BORDER}==========================={RESET}\n", flush=True)
+
+# ========================== STATE PERSISTENCE ==========================
+def save_state() -> None:
+    state = {"active_position": active_position, "entry_price": entry_price, "token_amount": token_amount, "last_trade_time": last_trade_time, "last_trade_type": last_trade_type, "highest_price_since_entry": highest_price_since_entry}
+    try:
+        temp_file = STATE_FILE + ".tmp"
+        with open(temp_file, "w") as f: json.dump(state, f)
+        os.replace(temp_file, STATE_FILE)
+    except Exception as e: logging.error(f"Failed to save state: {e}")
+
+def load_state() -> None:
+    global active_position, entry_price, token_amount, last_trade_time, last_trade_type, highest_price_since_entry
+    if os.path.exists(STATE_FILE):
+        try:
+            with open(STATE_FILE, "r") as f: state = json.load(f)
+            active_position = state.get("active_position", False); entry_price = state.get("entry_price", 0.0)
+            token_amount = state.get("token_amount", 0.0); last_trade_time = state.get("last_trade_time", 0)
+            last_trade_type = state.get("last_trade_type", "NONE"); highest_price_since_entry = state.get("highest_price_since_entry", 0.0)
+            if active_position: logging.info(f"Restored active position: {token_amount} @ ${entry_price:.4f}")
+        except Exception as e: logging.error(f"Failed to load state: {e}")
+
+# ========================== ROBUST BACKTESTER ==========================
+async def run_strategy_backtest(pair: str, total_candles: int = BACKTEST_CANDLES) -> None:
+    logging.info(f"Backtesting {pair} over {total_candles} candles...")
+    async with aiohttp.ClientSession() as session:
+        api = KrakenAPI()
+        history = await api.fetch_ohlc_history(session, total_candles, interval=1)
+        
+    if len(history) < MEDIAN_LOOKBACK + 50: logging.error(f"Insufficient history."); return
+    zm = ZoneMachine(); health_tracker = SwingHealthTracker()
+    if not zm.init(history[:MEDIAN_LOOKBACK]): logging.error("Backtest zone init failed."); return
+    
+    active = False; entry = amt = highest = entry_ts = last_signal_ts = 0.0
+    realized = 0.0; peak_equity = 0.0; max_drawdown = 0.0; trades = []; equity_curve = []
+    
+    for i in range(MEDIAN_LOOKBACK, len(history)):
+        window = history[i - MEDIAN_LOOKBACK:i + 1]; candle = window[-1]; price = candle['close']; ts = candle['timestamp']
+        if zm.check_redefinition(price, window): zm.init(window)
+        m, s, _ = calc_macd(window)
+        trend = "UP" if m is not None and s is not None and m > s else ("DOWN" if m is not None and s is not None else "UNKNOWN")
+        pos = {'active': active, 'entry': entry, 'time': entry_ts, 'amt': amt}
+        fake_ob = {'bids': [(price * 0.999, 100000.0)], 'asks': [(price * 1.001, 100000.0)]}
+        health_tracker.update(price, fake_ob, window)
+        feat = calculate_all_features(price, zm, trend, fake_ob, pos, window)
+        
+        if active:
+            highest = max(highest, price)
+            slippage_factor = np.random.normal(0, MAX_SLIPPAGE_PCT / 2); fill_price = price * (1 - slippage_factor)
+            pnl = calc_profit(entry, fill_price, amt)
+            forced = None
+            
+            atr = zm._get_atr(window)
+            trailing_stop_price = highest - (atr * ATR_STOP_MULT)
+            take_profit_price = entry + (atr * ATR_TP_MULT)
+            
+            if ts - entry_ts > MAX_HOLD_TIME_SEC: forced = "MAX_HOLD"
+            elif amt * fill_price < MIN_ORDER_USD: forced = "DUST"
+            elif fill_price <= trailing_stop_price: forced = "TRAILING_STOP"
+            elif fill_price >= take_profit_price: forced = "TAKE_PROFIT"
+            
+            if forced:
+                realized += pnl; trades.append({'pnl': pnl, 'reason': forced, 'ts': ts})
+                active = False; amt = 0.0; highest = 0.0; last_signal_ts = ts
+        else:
+            should_buy, should_sell, reason = pre_ml_filters(feat, price, zm, fake_ob, pos, None, health_tracker)
+            if ts - last_signal_ts < AUTO_COOLDOWN_SEC: should_buy = False
+            if should_buy:
+                slippage_factor = np.random.normal(0, MAX_SLIPPAGE_PCT / 2); fill_price = price * (1 + slippage_factor)
+                size = round(BASE_INVESTMENT / fill_price, 4 if fill_price < 1.0 else BOND_DECIMALS)
+                if size * fill_price >= MIN_ORDER_USD:
+                    active = True; entry = fill_price; amt = size; highest = fill_price; entry_ts = ts; last_signal_ts = ts
+                    
+        equity = realized + (calc_profit(entry, price, amt) if active else 0.0)
+        equity_curve.append({'ts': ts, 'equity': equity})
+        peak_equity = max(peak_equity, equity)
+        if peak_equity > 0:
+            current_dd = (peak_equity - equity) / peak_equity; max_drawdown = max(max_drawdown, current_dd)
+        if max_drawdown > 0.50: logging.warning("Max drawdown limit (50%) reached. Stopping early."); break
+        
+    if active:
+        slippage_factor = np.random.normal(0, MAX_SLIPPAGE_PCT / 2); fill_price = history[-1]['close'] * (1 - slippage_factor)
+        final_pnl = calc_profit(entry, fill_price, amt); realized += final_pnl
+        trades.append({'pnl': final_pnl, 'reason': "END_OF_BACKTEST", 'ts': history[-1]['timestamp']})
+        
+    wins = [t for t in trades if t['pnl'] > 0]
+    logging.info("=" * 50); logging.info(f"BACKTEST RESULT: {pair}")
+    logging.info(f"Candles: {len(history)} | Trades: {len(trades)} | Wins: {len(wins)}")
+    logging.info(f"Win rate: {len(wins) / len(trades) * 100:.1f}%" if trades else "Win rate: N/A")
+    logging.info(f"Net PnL: ${realized:+.2f} | Max drawdown: {max_drawdown*100:.2f}%")
+    logging.info("=" * 50)
+    with open("backtest_results.json", "w") as f:
+        json.dump({'pair': pair, 'candles': len(history), 'trades': trades, 'net_pnl': realized, 'max_drawdown': max_drawdown, 'equity_curve': equity_curve}, f, indent=2)
+
+# ========================== MAIN ASYNC LOOP ==========================
+async def main() -> None:
+    global active_position, entry_price, token_amount, last_trade_time, last_trend, last_trade_type, trading_paused, KRAKEN_PAIR, consecutive_failures, highest_price_since_entry
+    
+    # Start the background CLI listener thread (SOLE reader of stdin)
+    threading.Thread(target=cli_listener, daemon=True).start()
+    
+    async with aiohttp.ClientSession() as session:
+        api = KrakenAPI()
+        KRAKEN_PAIR = await get_valid_kraken_pair(session, api, TRADING_PAIR)
+        logging.info(f"Validated pair: {KRAKEN_PAIR}")
+        
+        zm = ZoneMachine(); health_tracker = SwingHealthTracker(); ml = MLAdvisor() if ML_ENABLED else None
+        pos = {'active': False, 'entry': 0.0, 'time': 0.0, 'amt': 0.0}
+        
+        ohlc = await api.get_ohlc(session, 1, MEDIAN_LOOKBACK)
+        if not zm.init(ohlc):
+            logging.error("Could not initialize zones. Retrying in 30s...")
+            await asyncio.sleep(30)
+            ohlc = await api.get_ohlc(session, 1, MEDIAN_LOOKBACK)
+            if not zm.init(ohlc): logging.critical("Zone init failed after retry. Exiting."); sys.exit(1)
+            
+        logging.info(f"Zones initialized ({'STATIC' if USE_STATIC_ZONES else 'ATR'}). Median: ${zm.median:.4f}")
+        print(f"\n{BORDER}🚀 Bot Started. Monitoring {KRAKEN_PAIR}...{RESET}")
+        print(f"{BORDER}Type 'p' to pause, or use commands when paused.{RESET}\n", flush=True)
+        await asyncio.sleep(PRICE_CHECK_INTERVAL)
+        
+        while True:
+            try:
+                # [FIX 2] Non-blocking CLI check. Handled identically whether paused or not.
+                cmd = check_cli_input()
+                if cmd:
+                    if trading_paused:
+                        if cmd == 'r': 
+                            trading_paused = False; print(f"{PROF_P}▶ RESUMED{RESET}", flush=True)
+                        elif cmd == 'q':
+                            if active_position: logging.warning(f"Position still active! Entry: ${entry_price:.4f} | Amt: {token_amount:.8f}")
+                            print("\n👋 Exiting...", flush=True); sys.exit(0)
+                        elif cmd in ('b', 's'): 
+                            await execute_manual(session, api, cmd)
+                        elif cmd == 'z':
+                            ohlc = await api.get_ohlc(session, 1, MEDIAN_LOOKBACK)
+                            if ohlc: zm.init(ohlc); logging.info("🔄 Zones manually refreshed")
+                        else: 
+                            print(f"{SUB}Unknown command. Use: r, q, b, s, z{RESET}", flush=True)
+                    else:
+                        if cmd == 'p':
+                            trading_paused = True
+                            print(f"\n{BORDER}⏸ PAUSED{RESET} | Commands: {SUB}r{RESET}=resume {SUB}q{RESET}=quit {SUB}b{RESET}=buy {SUB}s{RESET}=sell {SUB}z{RESET}=refresh zones{RESET}", flush=True)
+                        elif cmd in ('b', 's'):
+                            await execute_manual(session, api, cmd)
+                
+                if trading_paused:
+                    await asyncio.sleep(1) # Just wait for commands
+                    continue
+
+                if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
+                    print_ticket("API", "CIRCUIT BREAK", 0, 0, error=f"API failed {consecutive_failures}x. Trading paused.", trade_type="SYSTEM")
+                    trading_paused = True; consecutive_failures = 0
+                    
+                if time.time() - last_trade_time < AUTO_COOLDOWN_SEC and last_trade_type != "NONE": 
+                    await asyncio.sleep(PRICE_CHECK_INTERVAL); continue
+                
+                # Concurrent API Fetching
+                price, ob, ohlc = await asyncio.gather(
+                    api.get_ticker(session),
+                    api.get_order_book(session),
+                    api.get_ohlc(session, 1, MEDIAN_LOOKBACK)
+                )
+                
+                if not price or not ob or not ohlc:
+                    consecutive_failures += 1
+                    if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
+                        print_ticket("API", "CIRCUIT BREAK", 0, 0, error=f"API failed {consecutive_failures}x. Trading paused.", trade_type="SYSTEM")
+                        trading_paused = True; consecutive_failures = 0
+                    await asyncio.sleep(5); continue
+                    
+                consecutive_failures = 0; price = round(price, 4)
+                macd_line, signal_line, _ = calc_macd(ohlc)
+                last_trend = "UP" if macd_line is not None and signal_line is not None and macd_line > signal_line else ("DOWN" if macd_line is not None and signal_line is not None else "UNKNOWN")
+                bb_mid, bb_upper, bb_lower = calc_bollinger(ohlc); iqr_q1, iqr_q3, iqr_val = calc_iqr(ohlc, IQR_ML_LOOKBACK)
+                
+                if ohlc and len(ohlc) >= 10 and zm.check_redefinition(price, ohlc): logging.info("🔄 Zones redefined."); zm.init(ohlc)
+                aH = float(np.max([x['high'] for x in ohlc])) if ohlc else 0.0; aL = float(np.min([x['low'] for x in ohlc])) if ohlc else 0.0; aM = zm.median
+                
+                if active_position: pos.update({'active': True, 'entry': entry_price, 'time': last_trade_time, 'amt': token_amount})
+                else: pos.update({'active': False, 'amt': 0.0})
+                
+                health_tracker.update(price, ob, ohlc)
+                features = calculate_all_features(price, zm, last_trend, ob, pos, ohlc)
+                if ml: ml.hist.append(features)
+                
+                if active_position:
+                    highest_price_since_entry = max(highest_price_since_entry, price); now = time.time(); forced_reason = None
+                    atr = zm._get_atr(ohlc)
+                    trailing_stop_price = highest_price_since_entry - (atr * ATR_STOP_MULT)
+                    take_profit_price = entry_price + (atr * ATR_TP_MULT)
+                    
+                    if now - last_trade_time > MAX_HOLD_TIME_SEC: forced_reason = "MAX HOLD TIME"
+                    elif token_amount * price < MIN_ORDER_USD: forced_reason = "DUST CLEAR"
+                    elif price <= trailing_stop_price: forced_reason = "ATR TRAILING STOP"
+                    elif price >= take_profit_price: forced_reason = "ATR TAKE PROFIT"
+                    
+                    if forced_reason:
+                        logging.warning(f"{forced_reason} HIT at ${price:.4f}")
+                        res = await api.place_order(session, 'sell', token_amount, price, ot='market')
+                        if res and not res.get('error'):
+                            txid = res.get('result', {}).get('txid', ['N/A'])[0] if isinstance(res.get('result', {}).get('txid'), list) else 'N/A'
+                            print_ticket("SELL", forced_reason, price, token_amount, txid=txid, trade_type="AUTO")
+                            if ml: ml.record(features, entry_price, price, token_amount)
+                            active_position = False; token_amount = 0.0; highest_price_since_entry = 0.0; last_trade_time = now; last_trade_type = "AUTO SELL"; save_state()
+                        await asyncio.sleep(PRICE_CHECK_INTERVAL); continue
+                        
+                should_buy, should_sell, reason = trade_decision(features, price, zm, ob, pos, ml, health_tracker)
+                
+                if should_sell and active_position:
+                    # [FIX 3] Acquire lock before mutating state
+                    async with trade_lock:
+                        if active_position: # Double-check inside lock
+                            logging.info(f"Executing SELL ({reason})")
+                            res = await api.place_order(session, 'sell', token_amount, price, ot='market')
+                            if res and not res.get('error'):
+                                txid = res.get('result', {}).get('txid', ['N/A'])[0] if isinstance(res.get('result', {}).get('txid'), list) else 'N/A'
+                                print_ticket("SELL", "SUCCESS", price, token_amount, txid=txid, trade_type="AUTO")
+                                if ml: ml.record(features, entry_price, price, token_amount)
+                                active_position = False; token_amount = 0.0; highest_price_since_entry = 0.0; last_trade_time = time.time(); last_trade_type = "AUTO SELL"; save_state()
+                            else:
+                                err = res.get('error', ['Unknown'])[0] if isinstance(res.get('error'), list) else 'No response'
+                                print_ticket("SELL", "FAILED", price, token_amount, error=err, trade_type="AUTO")
+                            last_trade_time = time.time()
+                    await asyncio.sleep(PRICE_CHECK_INTERVAL); continue
+                    
+                if should_buy and not active_position and not trading_paused:
+                    # [FIX 3] Acquire lock before mutating state
+                    async with trade_lock:
+                        if not active_position: # Double-check inside lock
+                            bet = get_kelly_bet(ml)
+                            if bet == 0: 
+                                await asyncio.sleep(PRICE_CHECK_INTERVAL); continue
+                            amt, avg_price, slippage = dyn_size(price, 'buy', ob, max_inv=bet)
+                            if amt > 0:
+                                res = await api.place_order(session, 'buy', amt, avg_price)
+                                if res and not res.get('error'):
+                                    active_position = True; entry_price = avg_price; token_amount = amt; highest_price_since_entry = avg_price; last_trade_time = time.time(); last_trade_type = "AUTO BUY"
+                                    txid = res.get('result', {}).get('txid', ['N/A'])[0] if isinstance(res.get('result', {}).get('txid'), list) else 'N/A'
+                                    print_ticket("BUY", "SUCCESS", avg_price, amt, txid=txid, trade_type="AUTO")
+                                    logging.info(f"Kelly bet: ${bet:.2f} | Slippage: {slippage:.4%} | Spring: {features['spring']:.2f} | Health: {'✓' if health_tracker.healthy_buy_ready else '⏳'}"); save_state()
+                                else:
+                                    err = res.get('error', ['Unknown'])[0] if isinstance(res.get('error'), list) else 'No response'
+                                    print_ticket("BUY", "REJECTED", price, 0.0, error=err, trade_type="AUTO")
+                                last_trade_time = time.time()
+                        
+                print_dash(price, zm, last_trend, active_position, token_amount, calc_profit(entry_price, price, token_amount) if active_position else 0.0, last_trade_type, entry_price, aH, aL, aM, bb_mid or 0, bb_upper or 0, bb_lower or 0, iqr_q1 or 0, iqr_q3 or 0, iqr_val or 0, features['spring'], health_tracker)
+                await asyncio.sleep(PRICE_CHECK_INTERVAL)
+                
+            except KeyboardInterrupt:
+                trading_paused = True
+                print(f"\n{BORDER}⏸ PAUSED{RESET} | Commands: {SUB}r{RESET}=resume {SUB}q{RESET}=quit {SUB}b{RESET}=buy {SUB}s{RESET}=sell {SUB}z{RESET}=refresh zones{RESET}", flush=True)
+            except Exception as e: 
+                logging.error(f"Loop error: {e}", exc_info=True)
+                await asyncio.sleep(10)
+
+# ========================== SIGTERM HANDLER ==========================
+def signal_term_handler(signum, frame) -> None:
+    if active_position:
+        logging.critical(f"SIGTERM with ACTIVE POSITION! Entry: ${entry_price:.4f}, Amt: {token_amount:.8f}")
+        with open("emergency_exit.log", "a") as f: f.write(f"{time.time()}: SIGTERM with position. Entry={entry_price}, Amt={token_amount}\n")
+    sys.exit(0)
+
+# ========================== ENTRY POINT ==========================
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Depth-Aware Trading Bot v4.1")
+    parser.add_argument('--backtest', action='store_true', help="Run robust historical backtest")
+    parser.add_argument('--candles', type=int, default=BACKTEST_CANDLES, help="Candles to backtest")
+    parser.add_argument('--verbose', action='store_true', help="Enable DEBUG logging")
+    args = parser.parse_args()
+    if args.verbose: logging.getLogger().setLevel(logging.DEBUG)
+    
+    if args.backtest:
+        # [FIX 1] Resolve pair globally before backtest
+        async def resolve_and_backtest():
+            global KRAKEN_PAIR
+            async with aiohttp.ClientSession() as session:
+                api = KrakenAPI()
+                KRAKEN_PAIR = await get_valid_kraken_pair(session, api, TRADING_PAIR)
+            await run_strategy_backtest(KRAKEN_PAIR, args.candles)
+        asyncio.run(resolve_and_backtest())
+    else:
+        signal.signal(signal.SIGTERM, signal_term_handler)
+        load_state()
+        asyncio.run(main())
